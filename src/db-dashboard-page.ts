@@ -168,6 +168,7 @@ export function getDatabaseDashboardHtml(): string {
             <div class="spacer"></div>
             <button id="db-ddl" class="secondary">数据库 DDL</button>
             <button id="ddl-copy" class="secondary" disabled>复制 DDL</button>
+            <button id="ddl-download" class="secondary" disabled>下载 .sql</button>
           </div>
           <pre class="ddl" id="ddl-output">// 在左侧选择一张数据表,这里会显示从系统目录生成的完整建表 DDL。</pre>
         </div>
@@ -248,6 +249,19 @@ export function getDatabaseDashboardHtml(): string {
       // 过期响应守卫:每次发起生成递增,响应回来时对不上号就丢弃
       var ddlToken = 0
 
+      // 当前 DDL 对应的下载文件名:单表为 <schema>-<table>.sql,整库为 <库名>-schema.sql
+      var ddlFileName = ''
+
+      function setDdlActionsEnabled(enabled) {
+        document.getElementById('ddl-copy').disabled = !enabled
+        document.getElementById('ddl-download').disabled = !enabled
+      }
+
+      // 文件名里不能出现路径分隔符等字符
+      function sqlFileName(value) {
+        return String(value).replace(/[\\/:*?"<>|]+/g, '_')
+      }
+
       function clearTableSelection() {
         var tbody = document.getElementById('table-rows')
         for (var row of tbody.querySelectorAll('tr.selected')) row.classList.remove('selected')
@@ -282,11 +296,12 @@ export function getDatabaseDashboardHtml(): string {
         var token = ++ddlToken
         document.getElementById('ddl-target').textContent = qualifiedName(schema, table)
         document.getElementById('ddl-output').textContent = '// 正在生成 DDL…'
-        document.getElementById('ddl-copy').disabled = true
+        setDdlActionsEnabled(false)
         api('tables/ddl', { schema: schema, table: table }).then(function (result) {
           if (token !== ddlToken) return
           document.getElementById('ddl-output').textContent = result.ddl
-          document.getElementById('ddl-copy').disabled = false
+          ddlFileName = sqlFileName(schema + '-' + table) + '.sql'
+          setDdlActionsEnabled(true)
           clearError()
         }).catch(function (error) {
           if (token !== ddlToken) return
@@ -300,13 +315,14 @@ export function getDatabaseDashboardHtml(): string {
         clearTableSelection()
         document.getElementById('ddl-target').textContent = '数据库 DDL'
         document.getElementById('ddl-output').textContent = '// 正在生成整个数据库的 DDL,数据表多时需要几秒钟…'
-        document.getElementById('ddl-copy').disabled = true
+        setDdlActionsEnabled(false)
         var button = document.getElementById('db-ddl')
         button.disabled = true
         api('database/ddl', {}).then(function (result) {
           if (token !== ddlToken) return
           document.getElementById('ddl-output').textContent = result.ddl
-          document.getElementById('ddl-copy').disabled = false
+          ddlFileName = sqlFileName(result.name) + '-schema.sql'
+          setDdlActionsEnabled(true)
           clearError()
         }).catch(function (error) {
           if (token !== ddlToken) return
@@ -324,6 +340,23 @@ export function getDatabaseDashboardHtml(): string {
           button.textContent = '已复制'
           setTimeout(function () { button.textContent = '复制 DDL' }, 1500)
         })
+      })
+
+      document.getElementById('ddl-download').addEventListener('click', function () {
+        var content = document.getElementById('ddl-output').textContent
+        if (!content) return
+        var url = URL.createObjectURL(new Blob([content], { type: 'application/sql;charset=utf-8' }))
+        var link = document.createElement('a')
+        link.href = url
+        link.download = ddlFileName || 'schema.sql'
+        link.rel = 'noopener'
+        document.body.appendChild(link)
+        link.click()
+        link.remove()
+        URL.revokeObjectURL(url)
+        var button = document.getElementById('ddl-download')
+        button.textContent = '已下载'
+        setTimeout(function () { button.textContent = '下载 .sql' }, 1500)
       })
 
       // —— 初始加载 ——
