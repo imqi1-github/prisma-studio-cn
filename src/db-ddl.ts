@@ -152,6 +152,12 @@ interface TableDdlResult {
   deferredAttaches: string[]
   /** serial 序列的 OWNED BY 需等表建好后再执行 */
   deferredSequenceOwnership: string[]
+  /** 是否为实际存储数据的表(分区父表 relkind='p' 不直接存数据) */
+  isDataTable: boolean
+  /** 可用于数据导入的列名(排除生成列) */
+  dataColumns: string[]
+  /** 是否含 GENERATED ALWAYS 标识列:插入时需 OVERRIDING SYSTEM VALUE */
+  hasIdentityAlways: boolean
 }
 
 /**
@@ -365,7 +371,15 @@ async function buildTableDdl(
     }
   }
 
-  return { lines, deferredConstraints, deferredAttaches, deferredSequenceOwnership }
+  return {
+    lines,
+    deferredConstraints,
+    deferredAttaches,
+    deferredSequenceOwnership,
+    isDataTable: info.relkind === 'r',
+    dataColumns: columns.filter((column) => column.generated === null).map((column) => column.name),
+    hasIdentityAlways: columns.some((column) => column.identity === 'a'),
+  }
 }
 
 /** 单张表的建表 DDL(供「复制 DDL」与「下载 .sql」使用) */
@@ -399,15 +413,48 @@ interface FunctionRow {
   definition: string
 }
 
+export interface DdlDataTable {
+  schema: string
+  table: string
+  /** 可写入的列(已排除生成列),按 attnum 排序 */
+  columns: string[]
+  /** 含 GENERATED ALWAYS 标识列,插入时需 OVERRIDING SYSTEM VALUE */
+  identityAlways: boolean
+}
+
+export interface DatabaseDdlSections {
+  name: string
+  /** 文件头、扩展、Schema、类型、序列 */
+  preamble: string
+  /** 数据表(含主键 / 唯一 / 检查约束与独立索引) */
+  tables: string
+  /** 外键、分区索引 ATTACH、序列 OWNED BY */
+  postTables: string
+  /** 函数、视图 / 物化视图、触发器 */
+  trailing: string
+  /** 需要导出数据的表 */
+  dataTables: DdlDataTable[]
+  /** 需要恢复当前值的序列(含 serial / identity 列拥有的序列) */
+  sequences: Array<{ schema: string; name: string }>
+  /** 已填充的物化视图,数据恢复后需要 REFRESH */
+  refreshMatviews: Array<{ schema: string; name: string }>
+}
+
 /**
- * 整个数据库的 DDL 脚本:
+ * 整个数据库的 DDL,按节拆分:
  * 扩展 → 用户类型(枚举、域) → 序列 → 数据表(按分区层级) → 外键 →
  * 函数 → 视图 / 物化视图 → 触发器。
  *
- * 建库语句不直接输出为可执行语句(CREATE DATABASE 不能与其它语句在同一个
- * 事务 / 多语句批次里执行),而是以注释形式写在文件头,并标明需连接新库后再执行。
+ * 完整备份时把数据节插在 tables 与 postTables 之间:表级约束(主键 / 唯一 / 检查)
+ * 已存在,外键与触发器尚未创建,因此无需按外键依赖顺序导入数据。
+ *
+ * 建库语句(CREATE DATABASE)不能与其它语句同处一个事务 / 批次,
+ * 所以它以注释形式写在文件头,并标明需先建库、连接新库后再执行本脚本。
  */
-export async function getDatabaseDdlSql(sql: postgres.Sql): Promise<{ name: string; ddl: string }> {
+export async function buildDatabaseDdlSections(
+  sql: postgres.Sql,
+  mode: 'schema' | 'backup',
+): Promise<DatabaseDdlSections> {
   await useExportSearchPath(sql)
 
   const [database] = await sql`
@@ -435,10 +482,18 @@ export async function getDatabaseDdlSql(sql: postgres.Sql): Promise<{ name: stri
     `CREATE DATABASE ${quoteIdent(databaseName)} WITH OWNER ${quoteIdent(String(database.owner))} TEMPLATE template0` +
     ` ENCODING ${quoteLiteral(String(database.encoding))}${localeParts.join('')};`
 
-  lines.push('-- 由 Prisma Studio 中文版「数据库」看板生成')
+  lines.push(
+    mode === 'backup'
+      ? '-- 由 Prisma Studio 中文版「数据库」看板生成(完整备份:结构 + 数据)'
+      : '-- 由 Prisma Studio 中文版「数据库」看板生成',
+  )
   lines.push(`-- 目标数据库:${databaseName}`)
-  lines.push('-- 本脚本可在空库中一次性执行;但 CREATE DATABASE 不能与其它语句同处一个事务 / 批次,')
-  lines.push('-- 所以建库语句未直接执行,重建时请先单独执行下面这行,连接到新库后再执行本脚本:')
+  if (mode === 'backup') {
+    lines.push('-- 恢复方式:先单独执行下面这行建库并连接到新库,再执行本脚本(例如 psql -v ON_ERROR_STOP=1 -d <新库> -f <本文件>):')
+  } else {
+    lines.push('-- 本脚本可在空库中一次性执行;但 CREATE DATABASE 不能与其它语句同处一个事务 / 批次,')
+    lines.push('-- 所以建库语句未直接执行,重建时请先单独执行下面这行,连接到新库后再执行本脚本:')
+  }
   lines.push(`-- ${createDatabaseStatement}`)
   lines.push('')
 
@@ -541,7 +596,6 @@ export async function getDatabaseDdlSql(sql: postgres.Sql): Promise<{ name: stri
 
   // —— 序列:独立序列与 serial 列拥有的序列在此创建;identity 序列随列内联创建 ——
   const allSequences = await loadSequences(sql)
-  const sequenceByOid = new Map(allSequences.map((sequence) => [sequence.oid, sequence]))
 
   for (const sequence of allSequences) {
     if (sequence.depType === 'i') continue
@@ -552,6 +606,9 @@ export async function getDatabaseDdlSql(sql: postgres.Sql): Promise<{ name: stri
   if (allSequences.some((sequence) => sequence.depType !== 'i')) {
     lines.push('')
   }
+
+  const preamble = lines.join('\n').trimEnd()
+  lines.length = 0
 
   // —— 数据表:按分区层级深度排序,父表先于分区子表 ——
   const tableRows = await sql`
@@ -584,9 +641,12 @@ export async function getDatabaseDdlSql(sql: postgres.Sql): Promise<{ name: stri
   const deferredConstraints: string[] = []
   const deferredAttaches: string[] = []
   const deferredSequenceOwnership: string[] = []
+  const dataTables: DdlDataTable[] = []
 
   for (const row of tableRows) {
-    const result = await buildTableDdl(sql, String(row.schema), String(row.table), allSequences, {
+    const schema = String(row.schema)
+    const table = String(row.table)
+    const result = await buildTableDdl(sql, schema, table, allSequences, {
       includeSerialSequences: false,
       deferForeignKeys: true,
     })
@@ -594,7 +654,19 @@ export async function getDatabaseDdlSql(sql: postgres.Sql): Promise<{ name: stri
     deferredConstraints.push(...result.deferredConstraints)
     deferredAttaches.push(...result.deferredAttaches)
     deferredSequenceOwnership.push(...result.deferredSequenceOwnership)
+
+    if (result.isDataTable) {
+      dataTables.push({
+        schema,
+        table,
+        columns: result.dataColumns,
+        identityAlways: result.hasIdentityAlways,
+      })
+    }
   }
+
+  const tables = lines.join('\n').trim()
+  lines.length = 0
 
   const pushSection = (statements: string[]): void => {
     if (statements.length === 0) return
@@ -604,6 +676,9 @@ export async function getDatabaseDdlSql(sql: postgres.Sql): Promise<{ name: stri
   pushSection(deferredSequenceOwnership)
   pushSection(deferredConstraints)
   pushSection(deferredAttaches)
+
+  const postTables = lines.join('\n').trim()
+  lines.length = 0
 
   // —— 函数与存储过程(排除扩展成员,例如 pg_trgm 安装到 public 的函数) ——
   const functionRows = await sql`
@@ -710,6 +785,7 @@ export async function getDatabaseDdlSql(sql: postgres.Sql): Promise<{ name: stri
 
   for (const view of views) visit(view.oid)
 
+  const refreshMatviews: Array<{ schema: string; name: string }> = []
   const viewStatements: string[] = []
   for (const view of orderedViews) {
     const qualified = qualifiedIdent(view.schema, view.name)
@@ -719,6 +795,7 @@ export async function getDatabaseDdlSql(sql: postgres.Sql): Promise<{ name: stri
       const body = definition.endsWith(';') ? definition.slice(0, -1) : definition
       viewStatements.push(`CREATE MATERIALIZED VIEW ${qualified} AS\n${body}\nWITH NO DATA;`)
       viewStatements.push(`ALTER MATERIALIZED VIEW ${qualified} OWNER TO ${quoteIdent(view.owner)};`)
+      if (view.populated) refreshMatviews.push({ schema: view.schema, name: view.name })
     } else {
       viewStatements.push(`CREATE VIEW ${qualified} AS\n${ensureStatement(definition)}`)
       viewStatements.push(`ALTER VIEW ${qualified} OWNER TO ${quoteIdent(view.owner)};`)
@@ -759,5 +836,26 @@ export async function getDatabaseDdlSql(sql: postgres.Sql): Promise<{ name: stri
 
   pushSection(triggerRows.map((row) => ensureStatement(String(row.definition))))
 
-  return { name: databaseName, ddl: lines.join('\n') }
+  const trailing = lines.join('\n').trim()
+
+  return {
+    name: databaseName,
+    preamble,
+    tables,
+    postTables,
+    trailing,
+    dataTables,
+    sequences: allSequences.map((sequence) => ({ schema: sequence.schema, name: sequence.name })),
+    refreshMatviews,
+  }
+}
+
+/** 整个数据库的 DDL(不含数据),供「数据库 DDL」面板展示与复制。 */
+export async function getDatabaseDdlSql(sql: postgres.Sql): Promise<{ name: string; ddl: string }> {
+  const sections = await buildDatabaseDdlSections(sql, 'schema')
+  const ddl = [sections.preamble, sections.tables, sections.postTables, sections.trailing]
+    .filter((part) => part.trim() !== '')
+    .join('\n\n')
+
+  return { name: sections.name, ddl }
 }

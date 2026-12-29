@@ -6,7 +6,8 @@ import type { Executor, SequenceExecutor } from '@prisma/studio-core/data'
 import { type SerializedError, serializeError, type StudioBFFRequest } from '@prisma/studio-core/data/bff'
 
 import { SESSION_COOKIE_NAME, type StudioAuthService } from './auth.js'
-import { handleDbAdminApi } from './db-admin.js'
+import { DbAdminError, handleDbAdminApi } from './db-admin.js'
+import { createDatabaseBackupStream, probeDatabaseConnection } from './db-backup.js'
 import { getDatabaseDashboardHtml } from './db-dashboard-page.js'
 import {
   STUDIO_CSS_FILE_NAME,
@@ -314,6 +315,11 @@ export function createStudioRequestHandler({
       return (await handleDbAdminApi(action, payload, connectionString)) ?? textResponse('未找到', 404)
     }
 
+    // 完整备份(结构 + 数据):流式返回 .sql 文件
+    if (isGetOrHeadRequest(request.method) && pathname === '/db-dashboard/backup') {
+      return handleDatabaseBackupRequest(request.method, connectionString)
+    }
+
     if (request.method === 'POST' && pathname === '/bff') {
       return handleStudioBffRequest(await request.json(), executor)
     }
@@ -324,6 +330,31 @@ export function createStudioRequestHandler({
     }
 
     return textResponse('未找到', 404)
+  }
+}
+
+async function handleDatabaseBackupRequest(method: string, connectionString: string): Promise<Response> {
+  try {
+    if (method === 'HEAD') {
+      // 轻量预检:只确认数据库可连接;真正的 filename 由 GET 响应的 Content-Disposition 决定
+      await probeDatabaseConnection(connectionString)
+      return new Response(null, { status: 200, headers: { 'Cache-Control': 'no-store' } })
+    }
+
+    const backup = await createDatabaseBackupStream(connectionString)
+    return new Response(backup.body, {
+      headers: {
+        'Content-Type': 'application/sql; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${backup.fileName}"`,
+        'Cache-Control': 'no-store',
+      },
+      status: 200,
+    })
+  } catch (error) {
+    console.error('[数据库看板] 生成备份失败', error)
+    const message = error instanceof Error ? error.message : '生成备份失败。'
+    const status = error instanceof DbAdminError ? 400 : 500
+    return Response.json({ ok: false, error: message }, { status })
   }
 }
 

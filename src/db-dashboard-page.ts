@@ -4,6 +4,7 @@
  *
  * - 配色取自 studio.css 的主题变量,通过 prefers-color-scheme 跟随系统深浅色;
  * - 原生 JavaScript,无构建步骤;所有数据经 POST /db-api/<action> 只读获取;
+ * - 「下载完整备份」走 GET /db-dashboard/backup,流式返回结构 + 全部数据的 .sql 文件;
  * - 上半部分是数据库概览(基本信息、Schema、扩展),下半部分是数据表列表
  *   与 DDL 面板(单个数据表或整个数据库,由系统目录生成)。
  */
@@ -167,6 +168,7 @@ export function getDatabaseDashboardHtml(): string {
             <span class="target" id="ddl-target">在左侧选择一张数据表</span>
             <div class="spacer"></div>
             <button id="db-ddl" class="secondary">数据库 DDL</button>
+            <button id="db-backup" class="secondary" title="导出建表语句与全部数据(结构 + 数据,可直接用 psql 恢复)">下载完整备份</button>
             <button id="ddl-copy" class="secondary" disabled>复制 DDL</button>
             <button id="ddl-download" class="secondary" disabled>下载 .sql</button>
           </div>
@@ -339,6 +341,40 @@ export function getDatabaseDashboardHtml(): string {
           var button = document.getElementById('ddl-copy')
           button.textContent = '已复制'
           setTimeout(function () { button.textContent = '复制 DDL' }, 1500)
+        })
+      })
+
+      // 完整备份(结构 + 数据):服务端流式返回 .sql 附件,直接用链接下载以保留登录 Cookie
+      document.getElementById('db-backup').addEventListener('click', function () {
+        var button = this
+        if (button.disabled) return
+        button.disabled = true
+        button.textContent = '正在导出…'
+        clearError()
+
+        // 先发一次轻量 HEAD 预检:未登录 / 数据库异常时能显示明确错误,而不是把错误 JSON 当文件下载
+        fetch('/db-dashboard/backup', { method: 'HEAD' }).then(function (response) {
+          if (response.status === 401) {
+            window.top.location.reload()
+            return
+          }
+          if (response.ok) {
+            var link = document.createElement('a')
+            link.href = '/db-dashboard/backup'
+            link.rel = 'noopener'
+            document.body.appendChild(link)
+            link.click()
+            link.remove()
+            return
+          }
+          return response.json().catch(function () { return {} }).then(function (body) {
+            throw new Error(body.error || '生成备份失败,请稍后重试。')
+          })
+        }).catch(function (error) {
+          showError(error && error.message ? error.message : '生成备份失败,请稍后重试。')
+        }).finally(function () {
+          button.disabled = false
+          button.textContent = '下载完整备份'
         })
       })
 
