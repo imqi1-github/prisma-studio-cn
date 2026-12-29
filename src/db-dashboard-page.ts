@@ -353,7 +353,8 @@ export function getDatabaseDashboardHtml(): string {
         document.body.appendChild(link)
         link.click()
         link.remove()
-        URL.revokeObjectURL(url)
+        // 延迟释放:部分浏览器(Firefox)在 click 后异步读取 blob,立即 revoke 会取消下载
+        setTimeout(function () { URL.revokeObjectURL(url) }, 1000)
         var button = document.getElementById('ddl-download')
         button.textContent = '已下载'
         setTimeout(function () { button.textContent = '下载 .sql' }, 1500)
